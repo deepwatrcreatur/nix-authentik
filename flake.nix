@@ -38,6 +38,34 @@
         authentik-proxy = self.packages.${prev.system}.authentik-proxy;
       };
 
+      # Container mode with a pinned image; evaluated by `nix flake check`.
+      nixosConfigurations.authentik-container-example = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.authentik
+          {
+            networking.hostName = "authentik-container-example";
+            system.stateVersion = "25.11";
+            fileSystems."/" = {
+              device = "none";
+              fsType = "tmpfs";
+            };
+            boot.loader.grub.devices = [ "nodev" ];
+            services.authentik = {
+              enable = true;
+              domain = "auth.example.test";
+              blueprints.files."example.yaml" = "version: 1\nentries: []\n";
+              container = {
+                enable = true;
+                image = "ghcr.io/goauthentik/server:2026.11.1";
+                uid = 995;
+                gid = 994;
+              };
+            };
+          }
+        ];
+      };
+
       nixosConfigurations.authentik-example = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
