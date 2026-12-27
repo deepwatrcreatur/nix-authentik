@@ -642,13 +642,15 @@ in
           [ "podman-authentik-server.service" ] ++ lib.optional cfg.worker.enable "podman-authentik-worker.service"
         else
           [ "authentik-server.service" ] ++ lib.optional cfg.worker.enable "authentik-worker.service";
-      containerEnvironment = baseEnvironment // {
-        AUTHENTIK_POSTGRESQL__HOST = if cfg.database.createLocally then "/run/postgresql" else cfg.database.host;
-        AUTHENTIK_STORAGE__FILE__PATH = "/data";
-      } // lib.optionalAttrs (cfg.domain != null) {
-        # UPSTREAM: 2026.11 will not boot its web workers without a base URL.
-        AUTHENTIK_WEB__BASE_URL = "https://${cfg.domain}";
-      };
+      # UPSTREAM: 2026.11 will not boot its web workers without a base URL;
+      # derive one from domain unless settings (in baseEnvironment) set it.
+      containerEnvironment =
+        lib.optionalAttrs (cfg.domain != null) { AUTHENTIK_WEB__BASE_URL = "https://${cfg.domain}"; }
+        // baseEnvironment
+        // {
+          AUTHENTIK_POSTGRESQL__HOST = if cfg.database.createLocally then "/run/postgresql" else cfg.database.host;
+          AUTHENTIK_STORAGE__FILE__PATH = "/data";
+        };
       # GOTCHA: since 2026.5 the worker serves its own health and metrics
       # endpoints, by default on the server's ports; with host networking the
       # second one to start fails to bind, so the worker gets loopback ports.
