@@ -390,6 +390,40 @@ in
         default = [ ];
         description = "Extra `podman run` options for both containers.";
       };
+
+      upgradeSteps = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              version = lib.mkOption {
+                type = lib.types.str;
+                example = "2026.2.7";
+                description = "Release in the image, `YEAR.MINOR.PATCH`.";
+              };
+              image = lib.mkOption {
+                type = lib.types.str;
+                description = "Image reference, as for `container.image`.";
+              };
+              imageFile = lib.mkOption {
+                type = lib.types.nullOr lib.types.package;
+                default = null;
+                description = "Image archive, as for `container.imageFile`.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = ''
+          Releases to pass through, oldest first, before `container.image`
+          starts. Authentik refuses to skip a release line (2025.12 to 2026.5
+          fails before migrating), so a database several releases behind has
+          to run each one in between. Before the server starts, every step
+          newer than the database's recorded version runs `server` once on
+          loopback ports until it reports ready, which migrates the database
+          to that release. Steps the database has passed are skipped, as is
+          everything on a fresh database. Needs `database.createLocally`.
+        '';
+      };
     };
 
     applications.oidc = lib.mkOption {
@@ -612,11 +646,73 @@ in
           ++ map (name: "${managedBlueprintsDir}/${name}:/blueprints/${name}:ro") customBlueprintNames;
         # WHY: host networking reaches the local PostgreSQL and listens on the
         # host's ports as the native units did; TMPDIR is /dev/shm in the image.
+        # GOTCHA: the image's healthcheck runs as transient systemd units that
+        # fail while the server is still migrating, failing the deploy;
+        # systemd supervises the container already.
         extraOptions = [
           "--network=host"
           "--shm-size=512m"
+          "--no-healthcheck"
         ] ++ cfg.container.extraOptions;
       };
+      stepName = "authentik-upgrade-step";
+      # WHY: the step runs while the real server is down, but on its own
+      # loopback ports, so a mistake cannot answer on the service's ports.
+      stepPorts = {
+        AUTHENTIK_LISTEN__HTTP = "127.0.0.1:19000";
+        AUTHENTIK_LISTEN__HTTPS = "127.0.0.1:19443";
+        AUTHENTIK_LISTEN__METRICS = "127.0.0.1:19300";
+      };
+      upgradeStepsScript =
+        let
+          server = mkContainer "server";
+          runArgs = lib.escapeShellArgs (
+            [ "--rm" "--detach" "--name" stepName "--user" server.user "--env-file" containerEnvFile ]
+            ++ lib.concatLists (lib.mapAttrsToList (k: v: [ "--env" "${k}=${v}" ]) (server.environment // stepPorts))
+            ++ lib.concatMap (v: [ "--volume" v ]) server.volumes
+            ++ server.extraOptions
+          );
+          step = s: ''
+            if older "$(line "$current")" "$(line ${lib.escapeShellArg s.version})"; then
+              echo "authentik-upgrade-steps: $current -> ${s.version}"
+              ${lib.optionalString (s.imageFile != null) "podman load --quiet --input ${s.imageFile}"}
+              podman rm --force --ignore ${stepName} >/dev/null
+              podman run ${runArgs} ${lib.escapeShellArg s.image} server >/dev/null
+              until curl -sf -o /dev/null http://${stepPorts.AUTHENTIK_LISTEN__HTTP}/-/health/ready/; do
+                if [ "$(podman inspect --format '{{.State.Running}}' ${stepName} 2>/dev/null)" != true ]; then
+                  echo "authentik-upgrade-steps: ${s.version} exited before it was ready" >&2
+                  exit 1
+                fi
+                sleep 5
+              done
+              podman stop --time 60 ${stepName} >/dev/null
+              current=$(recorded)
+              if [ "$(line "$current")" != "$(line ${lib.escapeShellArg s.version})" ]; then
+                echo "authentik-upgrade-steps: database records $current after ${s.version}" >&2
+                exit 1
+              fi
+            fi
+          '';
+        in
+        pkgs.writeShellScript "authentik-upgrade-steps" ''
+          set -euo pipefail
+          recorded() {
+            ${pkgs.util-linux}/bin/runuser -u postgres -- ${config.services.postgresql.package}/bin/psql \
+              -d ${lib.escapeShellArg cfg.database.name} -Atc \
+              "select version from authentik_version_history order by timestamp desc limit 1" 2>/dev/null || true
+          }
+          line() { echo "$1" | cut -d. -f1,2; }
+          older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]; }
+          trap 'podman rm --force --ignore ${stepName} >/dev/null 2>&1 || true' EXIT
+
+          current=$(recorded)
+          if [ -z "$current" ]; then
+            echo "authentik-upgrade-steps: no recorded version (fresh database), nothing to do"
+            exit 0
+          fi
+          ${lib.concatMapStrings step cfg.container.upgradeSteps}
+          echo "authentik-upgrade-steps: database at $current"
+        '';
       effectiveBlueprintExtraDirs =
         lib.optionals hasRenderedBlueprints [ renderedBlueprintsDir ] ++ cfg.blueprints.extraDirs;
       renderBlueprintsScript = pkgs.writeShellScript "authentik-render-blueprints" ''
@@ -662,6 +758,10 @@ in
       {
         assertion = cfg.redis.createLocally || cfg.redis.host != "";
         message = "services.authentik.redis.host must be set when Redis is external.";
+      }
+      {
+        assertion = cfg.container.upgradeSteps == [ ] || (containerMode && cfg.database.createLocally);
+        message = "services.authentik.container.upgradeSteps needs container.enable and database.createLocally.";
       }
       {
         assertion = !containerMode || cfg.blueprints.extraDirs == [ ];
@@ -830,7 +930,9 @@ in
           ''}
 
           ${lib.optionalString (cfg.blueprints.files != { }) ''
-            cp -a --no-preserve=ownership ${storedBlueprintsDir}/. ${lib.escapeShellArg managedBlueprintsDir}/
+            # GOTCHA: copy the files, not linkFarm's store symlinks. Authentik
+            # rejects a blueprint whose real path is outside blueprints_dir.
+            cp -RL --no-preserve=ownership,mode ${storedBlueprintsDir}/. ${lib.escapeShellArg managedBlueprintsDir}/
           ''}
 
           ${lib.concatMapStringsSep "\n" (
@@ -982,9 +1084,27 @@ in
       };
     };
 
-    systemd.services.podman-authentik-server = lib.mkIf containerMode {
-      after = containerDeps ++ [ "network-online.target" ];
+    systemd.services.authentik-upgrade-steps = lib.mkIf (containerMode && cfg.container.upgradeSteps != [ ]) {
+      description = "Migrate the Authentik database through intermediate releases";
+      after = containerDeps;
       requires = containerDeps;
+      before = runtimeUnits;
+      path = [ config.virtualisation.podman.package pkgs.curl pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = upgradeStepsScript;
+        # One release's migrations can take a while on a large events table.
+        TimeoutStartSec = "1h";
+      };
+    };
+
+    systemd.services.podman-authentik-server = lib.mkIf containerMode {
+      after =
+        containerDeps
+        ++ [ "network-online.target" ]
+        ++ lib.optional (cfg.container.upgradeSteps != [ ]) "authentik-upgrade-steps.service";
+      requires = containerDeps ++ lib.optional (cfg.container.upgradeSteps != [ ]) "authentik-upgrade-steps.service";
       wants = [ "network-online.target" ];
     };
 

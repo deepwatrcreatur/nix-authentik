@@ -198,6 +198,27 @@ services.authentik.container = {
 Switching an existing native install to the container upgrades its database
 in place, and Authentik cannot downgrade: back up PostgreSQL first.
 
+Authentik also refuses to skip a release line (2025.12 straight to 2026.11
+stops before migrating). For a database several lines behind, list the
+releases in between, oldest first:
+
+```nix
+services.authentik.container.upgradeSteps = [
+  { version = "2026.2.7"; image = "ghcr.io/goauthentik/server:2026.2.7"; imageFile = ...; }
+  { version = "2026.5.10"; image = "ghcr.io/goauthentik/server:2026.5.10"; imageFile = ...; }
+  { version = "2026.8.7"; image = "ghcr.io/goauthentik/server:2026.8.7"; imageFile = ...; }
+];
+```
+
+Before the server starts, `authentik-upgrade-steps.service` reads the
+database's recorded version and runs each newer step's `server` on loopback
+ports (19000, 19443, 19300) until it reports ready, which migrates the
+database to that release. Steps already passed are skipped, as is a fresh
+database. It needs `database.createLocally`.
+
+`blueprints.files` are copied into the blueprints directory, not linked:
+Authentik refuses a blueprint whose real path is outside it.
+
 ## First-Boot Secrets
 
 For quick starts and dedicated hosts, the module can manage its own persistent
