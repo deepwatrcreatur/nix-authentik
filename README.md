@@ -185,8 +185,13 @@ services.authentik.container = {
 };
 ```
 
-- Host networking; the server listens where it would natively (9000, 9443).
+- Host networking; the server listens where it would natively (9000, 9443,
+  metrics 9300). The worker's own health and metrics endpoints (2026.5+) are
+  moved to `127.0.0.1:9001` and `127.0.0.1:9301` (`workerHealthPort`,
+  `workerMetricsPort`), since on the server's ports it cannot bind.
 - `mediaDir` is mounted at `/data` (`AUTHENTIK_STORAGE__FILE__PATH`).
+- `AUTHENTIK_WEB__BASE_URL` is `https://<domain>`: 2026.11 does not boot
+  without a base URL. Set `domain`, or set it yourself in `settings`.
 - Each custom blueprint is mounted at `/blueprints/<file>`, the path it has
   natively, so existing blueprint instances keep matching. The image's own
   system blueprints are used, never the nixpkgs package's.
