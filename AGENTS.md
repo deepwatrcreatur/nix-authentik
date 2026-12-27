@@ -7,7 +7,7 @@ packages already in nixpkgs (systemd units for `ak server` and `ak worker`).
   `packages` (re-exported from nixpkgs).
 - This flake does not package Authentik itself; version bumps come from the
   nixpkgs input (`nix flake update nixpkgs`).
-- Validate: `nix flake check`; evaluate a NixOS config with the module enabled.
+- Validate: `nix flake check`, which builds both example systems (`checks.x86_64-linux`, also what Buildbot builds).
 
 <!-- nix-agent-guides:core BEGIN (v3). Synced from deepwatrcreatur/nix-agent-guides templates/agents-core.md by scripts/sync-agents-core.sh. Edit it there, not here. -->
 ## Shared conventions

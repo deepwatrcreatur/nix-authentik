@@ -38,6 +38,12 @@
         authentik-proxy = self.packages.${prev.system}.authentik-proxy;
       };
 
+      # WHY: Buildbot builds `checks`; without them its eval fails outright.
+      # Each example's system is built, which also builds its units' scripts.
+      checks.x86_64-linux = lib.mapAttrs (_: c: c.config.system.build.toplevel) {
+        inherit (self.nixosConfigurations) authentik-example authentik-container-example;
+      };
+
       # Container mode with a pinned image; evaluated by `nix flake check`.
       nixosConfigurations.authentik-container-example = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
