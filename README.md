@@ -177,8 +177,9 @@ services.authentik.container = {
     hash = "sha256-...";
     finalImageTag = "2026.11.1";
   };
-  # The containers run as services.authentik.user, so PostgreSQL peer
-  # authentication on the mounted socket keeps working. Pin these.
+  # The containers run as these IDs, which the module assigns to
+  # services.authentik.user/group, so PostgreSQL peer authentication on the
+  # mounted socket keeps working. On an existing host use its current IDs.
   uid = 995;
   gid = 994;
 };

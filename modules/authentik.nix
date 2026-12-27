@@ -375,14 +375,16 @@ in
       uid = lib.mkOption {
         type = lib.types.int;
         description = ''
-          Numeric uid of `services.authentik.user`. The containers run as it, so
+          Numeric uid the containers run as, assigned to `services.authentik.user`
+          (by default; a different explicit uid fails an assertion), so
           PostgreSQL peer authentication over the mounted socket sees that user.
+          Pick one that is free on the host and keep it: files are owned by it.
         '';
       };
 
       gid = lib.mkOption {
         type = lib.types.int;
-        description = "Numeric gid of `services.authentik.group`.";
+        description = "Numeric gid the containers run as, assigned to `services.authentik.group` like `uid`.";
       };
 
       extraOptions = lib.mkOption {
@@ -764,6 +766,15 @@ in
         message = "services.authentik.container.upgradeSteps needs container.enable and database.createLocally.";
       }
       {
+        assertion =
+          !containerMode
+          || (
+            config.users.users.${cfg.user}.uid == cfg.container.uid
+            && config.users.groups.${cfg.group}.gid == cfg.container.gid
+          );
+        message = "services.authentik.container.uid/gid must match the ${cfg.user} account's uid and ${cfg.group} group's gid.";
+      }
+      {
         assertion = !containerMode || cfg.blueprints.extraDirs == [ ];
         message = "services.authentik.blueprints.extraDirs is not supported with services.authentik.container.enable; use blueprints.files or blueprints.rendered.";
       }
@@ -787,14 +798,16 @@ in
       }
     ];
 
+    # INVARIANT: in container mode the host account has the container's IDs,
+    # or PostgreSQL peer authentication and the mounted files stop matching.
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.group;
       home = cfg.stateDir;
       createHome = true;
-    };
+    } // lib.optionalAttrs containerMode { uid = lib.mkDefault cfg.container.uid; };
 
-    users.groups.${cfg.group} = { };
+    users.groups.${cfg.group} = lib.optionalAttrs containerMode { gid = lib.mkDefault cfg.container.gid; };
 
     environment.etc."authentik/config.yml".text = ''
       blueprints_dir: ${managedBlueprintsDir}
