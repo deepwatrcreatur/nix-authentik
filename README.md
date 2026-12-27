@@ -160,6 +160,66 @@ Low-level escape hatch for custom runtime-rendered blueprints.
 This is still available for unusual integrations, but standard OAuth/OIDC apps
 should prefer `services.authentik.applications.oidc`.
 
+### `services.authentik.container`
+
+Runs `ak server` and `ak worker` from Authentik's official OCI image under
+Podman instead of the nixpkgs package, for when nixpkgs lags the release you
+need. The module still provisions PostgreSQL, the secret key, the bootstrap
+password and your blueprints.
+
+```nix
+services.authentik.container = {
+  enable = true;
+  image = "ghcr.io/goauthentik/server:2026.11.1";
+  imageFile = pkgs.dockerTools.pullImage {
+    imageName = "ghcr.io/goauthentik/server";
+    imageDigest = "sha256:...";
+    hash = "sha256-...";
+    finalImageTag = "2026.11.1";
+  };
+  # The containers run as these IDs, which the module assigns to
+  # services.authentik.user/group, so PostgreSQL peer authentication on the
+  # mounted socket keeps working. On an existing host use its current IDs.
+  uid = 995;
+  gid = 994;
+};
+```
+
+- Host networking; the server listens where it would natively (9000, 9443).
+- `mediaDir` is mounted at `/data` (`AUTHENTIK_STORAGE__FILE__PATH`).
+- Each custom blueprint is mounted at `/blueprints/<file>`, the path it has
+  natively, so existing blueprint instances keep matching. The image's own
+  system blueprints are used, never the nixpkgs package's.
+- Secrets reach the containers through `secrets/container.env` (0600), not
+  the command line.
+- The server applies migrations at start; there is no `authentik-migrate`
+  unit, and Redis is not started (Authentik 2025.10+ does not use it).
+- `blueprints.extraDirs` is not supported in this mode.
+
+Switching an existing native install to the container upgrades its database
+in place, and Authentik cannot downgrade: back up PostgreSQL first.
+
+Authentik also refuses to skip a release line (2025.12 straight to 2026.11
+stops before migrating). For a database several lines behind, list the
+releases in between, oldest first:
+
+```nix
+services.authentik.container.upgradeSteps = [
+  { version = "2026.2.7"; image = "ghcr.io/goauthentik/server:2026.2.7"; imageFile = ...; }
+  { version = "2026.5.10"; image = "ghcr.io/goauthentik/server:2026.5.10"; imageFile = ...; }
+  { version = "2026.8.7"; image = "ghcr.io/goauthentik/server:2026.8.7"; imageFile = ...; }
+];
+```
+
+Before the server starts, `authentik-upgrade-steps.service` reads the
+database's recorded version and runs each newer step's `server` on loopback
+ports (19000, 19443, 19300) until it reports ready, which migrates the
+database to that release. Steps already passed are skipped, as is a fresh
+database. It needs `database.createLocally`.
+
+`blueprints.files` are copied into the blueprints directory, not linked:
+Authentik refuses a blueprint whose real path is outside it.
+
 ## First-Boot Secrets
 
 For quick starts and dedicated hosts, the module can manage its own persistent

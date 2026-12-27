@@ -348,6 +348,86 @@ in
       };
     };
 
+    container = {
+      enable = lib.mkEnableOption ''
+        running the server and worker from Authentik's official OCI image
+        under Podman, instead of the nixpkgs package. PostgreSQL, secrets and
+        blueprints stay managed by this module. The image ships its own
+        system blueprints and runs migrations at server start
+      '';
+
+      image = lib.mkOption {
+        type = lib.types.str;
+        example = "ghcr.io/goauthentik/server:2026.11.1";
+        description = "Image reference the containers run, matching `imageFile`.";
+      };
+
+      imageFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        description = ''
+          Image archive to load instead of pulling, such as
+          `pkgs.dockerTools.pullImage { ... }`. Pins the image in the Nix store
+          so boots and rollbacks need no registry.
+        '';
+      };
+
+      uid = lib.mkOption {
+        type = lib.types.int;
+        description = ''
+          Numeric uid the containers run as, assigned to `services.authentik.user`
+          (by default; a different explicit uid fails an assertion), so
+          PostgreSQL peer authentication over the mounted socket sees that user.
+          Pick one that is free on the host and keep it: files are owned by it.
+        '';
+      };
+
+      gid = lib.mkOption {
+        type = lib.types.int;
+        description = "Numeric gid the containers run as, assigned to `services.authentik.group` like `uid`.";
+      };
+
+      extraOptions = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Extra `podman run` options for both containers.";
+      };
+
+      upgradeSteps = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              version = lib.mkOption {
+                type = lib.types.str;
+                example = "2026.2.7";
+                description = "Release in the image, `YEAR.MINOR.PATCH`.";
+              };
+              image = lib.mkOption {
+                type = lib.types.str;
+                description = "Image reference, as for `container.image`.";
+              };
+              imageFile = lib.mkOption {
+                type = lib.types.nullOr lib.types.package;
+                default = null;
+                description = "Image archive, as for `container.imageFile`.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = ''
+          Releases to pass through, oldest first, before `container.image`
+          starts. Authentik refuses to skip a release line (2025.12 to 2026.5
+          fails before migrating), so a database several releases behind has
+          to run each one in between. Before the server starts, every step
+          newer than the database's recorded version runs `server` once on
+          loopback ports until it reports ready, which migrates the database
+          to that release. Steps the database has passed are skipped, as is
+          everything on a fresh database. Needs `database.createLocally`.
+        '';
+      };
+    };
+
     applications.oidc = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submodule (
@@ -533,6 +613,108 @@ in
   config =
     let
       hasRenderedBlueprints = cfg.blueprints.rendered != { } || cfg.applications.oidc != { };
+      containerMode = cfg.container.enable;
+      # INVARIANT: in container mode each custom blueprint is mounted at the
+      # path it had natively (/blueprints/<file>), so existing blueprint
+      # instances keep matching their files; the image's own blueprints stay.
+      customBlueprintNames =
+        lib.attrNames cfg.blueprints.files
+        ++ lib.mapAttrsToList (_: r: r.fileName) cfg.blueprints.rendered
+        ++ lib.mapAttrsToList (_: o: o.fileName) cfg.applications.oidc;
+      containerEnvFile = "${generatedSecretsDir}/container.env";
+      containerDeps =
+        [ "authentik-prepare-blueprints.service" "authentik-prepare-secrets.service" ]
+        ++ lib.optional cfg.database.createLocally "postgresql.service";
+      runtimeUnits =
+        if containerMode then
+          [ "podman-authentik-server.service" ] ++ lib.optional cfg.worker.enable "podman-authentik-worker.service"
+        else
+          [ "authentik-server.service" ] ++ lib.optional cfg.worker.enable "authentik-worker.service";
+      containerEnvironment = baseEnvironment // {
+        AUTHENTIK_POSTGRESQL__HOST = if cfg.database.createLocally then "/run/postgresql" else cfg.database.host;
+        AUTHENTIK_STORAGE__FILE__PATH = "/data";
+      };
+      mkContainer = command: {
+        inherit (cfg.container) image imageFile;
+        cmd = [ command ];
+        user = "${toString cfg.container.uid}:${toString cfg.container.gid}";
+        environment = lib.mapAttrs (_: renderValue) (
+          lib.filterAttrs (name: _: !(lib.hasPrefix "AUTHENTIK_REDIS__" name)) containerEnvironment
+        );
+        environmentFiles = [ containerEnvFile ];
+        volumes =
+          [ "${cfg.mediaDir}:/data" ]
+          ++ lib.optional cfg.database.createLocally "/run/postgresql:/run/postgresql"
+          ++ map (name: "${managedBlueprintsDir}/${name}:/blueprints/${name}:ro") customBlueprintNames;
+        # WHY: host networking reaches the local PostgreSQL and listens on the
+        # host's ports as the native units did; TMPDIR is /dev/shm in the image.
+        # GOTCHA: the image's healthcheck runs as transient systemd units that
+        # fail while the server is still migrating, failing the deploy;
+        # systemd supervises the container already.
+        extraOptions = [
+          "--network=host"
+          "--shm-size=512m"
+          "--no-healthcheck"
+        ] ++ cfg.container.extraOptions;
+      };
+      stepName = "authentik-upgrade-step";
+      # WHY: the step runs while the real server is down, but on its own
+      # loopback ports, so a mistake cannot answer on the service's ports.
+      stepPorts = {
+        AUTHENTIK_LISTEN__HTTP = "127.0.0.1:19000";
+        AUTHENTIK_LISTEN__HTTPS = "127.0.0.1:19443";
+        AUTHENTIK_LISTEN__METRICS = "127.0.0.1:19300";
+      };
+      upgradeStepsScript =
+        let
+          server = mkContainer "server";
+          runArgs = lib.escapeShellArgs (
+            [ "--rm" "--detach" "--name" stepName "--user" server.user "--env-file" containerEnvFile ]
+            ++ lib.concatLists (lib.mapAttrsToList (k: v: [ "--env" "${k}=${v}" ]) (server.environment // stepPorts))
+            ++ lib.concatMap (v: [ "--volume" v ]) server.volumes
+            ++ server.extraOptions
+          );
+          step = s: ''
+            if older "$(line "$current")" "$(line ${lib.escapeShellArg s.version})"; then
+              echo "authentik-upgrade-steps: $current -> ${s.version}"
+              ${lib.optionalString (s.imageFile != null) "podman load --quiet --input ${s.imageFile}"}
+              podman rm --force --ignore ${stepName} >/dev/null
+              podman run ${runArgs} ${lib.escapeShellArg s.image} server >/dev/null
+              until curl -sf -o /dev/null http://${stepPorts.AUTHENTIK_LISTEN__HTTP}/-/health/ready/; do
+                if [ "$(podman inspect --format '{{.State.Running}}' ${stepName} 2>/dev/null)" != true ]; then
+                  echo "authentik-upgrade-steps: ${s.version} exited before it was ready" >&2
+                  exit 1
+                fi
+                sleep 5
+              done
+              podman stop --time 60 ${stepName} >/dev/null
+              current=$(recorded)
+              if [ "$(line "$current")" != "$(line ${lib.escapeShellArg s.version})" ]; then
+                echo "authentik-upgrade-steps: database records $current after ${s.version}" >&2
+                exit 1
+              fi
+            fi
+          '';
+        in
+        pkgs.writeShellScript "authentik-upgrade-steps" ''
+          set -euo pipefail
+          recorded() {
+            ${pkgs.util-linux}/bin/runuser -u postgres -- ${config.services.postgresql.package}/bin/psql \
+              -d ${lib.escapeShellArg cfg.database.name} -Atc \
+              "select version from authentik_version_history order by timestamp desc limit 1" 2>/dev/null || true
+          }
+          line() { echo "$1" | cut -d. -f1,2; }
+          older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]; }
+          trap 'podman rm --force --ignore ${stepName} >/dev/null 2>&1 || true' EXIT
+
+          current=$(recorded)
+          if [ -z "$current" ]; then
+            echo "authentik-upgrade-steps: no recorded version (fresh database), nothing to do"
+            exit 0
+          fi
+          ${lib.concatMapStrings step cfg.container.upgradeSteps}
+          echo "authentik-upgrade-steps: database at $current"
+        '';
       effectiveBlueprintExtraDirs =
         lib.optionals hasRenderedBlueprints [ renderedBlueprintsDir ] ++ cfg.blueprints.extraDirs;
       renderBlueprintsScript = pkgs.writeShellScript "authentik-render-blueprints" ''
@@ -580,6 +762,27 @@ in
         message = "services.authentik.redis.host must be set when Redis is external.";
       }
       {
+        assertion = cfg.container.upgradeSteps == [ ] || (containerMode && cfg.database.createLocally);
+        message = "services.authentik.container.upgradeSteps needs container.enable and database.createLocally.";
+      }
+      {
+        assertion =
+          !containerMode
+          || (
+            config.users.users.${cfg.user}.uid == cfg.container.uid
+            && config.users.groups.${cfg.group}.gid == cfg.container.gid
+          );
+        message = "services.authentik.container.uid/gid must match the ${cfg.user} account's uid and ${cfg.group} group's gid.";
+      }
+      {
+        assertion = !containerMode || cfg.blueprints.extraDirs == [ ];
+        message = "services.authentik.blueprints.extraDirs is not supported with services.authentik.container.enable; use blueprints.files or blueprints.rendered.";
+      }
+      {
+        assertion = !containerMode || cfg.database.passwordFile == null || !cfg.database.createLocally;
+        message = "services.authentik.container uses peer authentication on the local PostgreSQL socket; database.passwordFile is for an external database.";
+      }
+      {
         assertion = cfg.bootstrap.enable || cfg.bootstrap.passwordFile == null;
         message = "services.authentik.bootstrap.passwordFile is only valid when bootstrap is enabled.";
       }
@@ -595,14 +798,16 @@ in
       }
     ];
 
+    # INVARIANT: in container mode the host account has the container's IDs,
+    # or PostgreSQL peer authentication and the mounted files stop matching.
     users.users.${cfg.user} = {
       isSystemUser = true;
       group = cfg.group;
       home = cfg.stateDir;
       createHome = true;
-    };
+    } // lib.optionalAttrs containerMode { uid = lib.mkDefault cfg.container.uid; };
 
-    users.groups.${cfg.group} = { };
+    users.groups.${cfg.group} = lib.optionalAttrs containerMode { gid = lib.mkDefault cfg.container.gid; };
 
     environment.etc."authentik/config.yml".text = ''
       blueprints_dir: ${managedBlueprintsDir}
@@ -619,7 +824,8 @@ in
       ];
     };
 
-    services.redis.servers.authentik = lib.mkIf cfg.redis.createLocally {
+    # WHY: Authentik 2025.10 and later keep their cache and tasks in PostgreSQL.
+    services.redis.servers.authentik = lib.mkIf (cfg.redis.createLocally && !containerMode) {
       enable = true;
       user = cfg.user;
       group = cfg.group;
@@ -638,11 +844,7 @@ in
 
     systemd.services.authentik-prepare-secrets = {
       description = "Prepare persistent Authentik secrets";
-      before = [
-        "authentik-server.service"
-      ] ++ lib.optionals cfg.worker.enable [
-        "authentik-worker.service"
-      ];
+      before = runtimeUnits;
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         Type = "oneshot";
@@ -680,22 +882,37 @@ in
               exit 1
             fi
           ''}
+
+          ${lib.optionalString containerMode ''
+            # SECURITY: secrets reach the containers through an env file, never argv.
+            umask 0077
+            tmp=${lib.escapeShellArg containerEnvFile}.tmp
+            {
+              printf 'AUTHENTIK_SECRET_KEY=%s\n' "$(tr -d '\n' < ${lib.escapeShellArg effectiveSecretKeyFile})"
+              ${lib.optionalString cfg.bootstrap.enable ''
+                printf 'AUTHENTIK_BOOTSTRAP_PASSWORD=%s\n' "$(tr -d '\n' < ${lib.escapeShellArg effectiveBootstrapPasswordFile})"
+              ''}
+              ${lib.optionalString (cfg.database.passwordFile != null) ''
+                printf 'AUTHENTIK_POSTGRESQL__PASSWORD=%s\n' "$(tr -d '\n' < ${lib.escapeShellArg cfg.database.passwordFile})"
+              ''}
+              ${lib.optionalString (cfg.bootstrapEmail != null) ''
+                printf 'AUTHENTIK_BOOTSTRAP_EMAIL=%s\n' ${lib.escapeShellArg cfg.bootstrapEmail}
+              ''}
+            } > "$tmp"
+            mv "$tmp" ${lib.escapeShellArg containerEnvFile}
+          ''}
         '';
         ReadWritePaths = [
           cfg.stateDir
           generatedSecretsDir
         ];
       };
+      path = [ pkgs.coreutils ];
     };
 
     systemd.services.authentik-prepare-blueprints = {
       description = "Prepare Authentik blueprints directory";
-      before = [
-        "authentik-migrate.service"
-        "authentik-server.service"
-      ] ++ lib.optionals cfg.worker.enable [
-        "authentik-worker.service"
-      ];
+      before = [ "authentik-migrate.service" ] ++ runtimeUnits;
       after = lib.optionals hasRenderedBlueprints [ "authentik-render-blueprints.service" ];
       requires = lib.optionals hasRenderedBlueprints [ "authentik-render-blueprints.service" ];
       wantedBy = [ "multi-user.target" ];
@@ -720,11 +937,15 @@ in
           install -d -m 0750 ${lib.escapeShellArg managedBlueprintsDir}
           ${pkgs.findutils}/bin/find ${lib.escapeShellArg managedBlueprintsDir} -mindepth 1 -delete
 
-          packaged_blueprints_dir="$(cat ${packagedBlueprintsDir})"
-          cp -a --no-preserve=ownership "$packaged_blueprints_dir"/. ${lib.escapeShellArg managedBlueprintsDir}/
+          ${lib.optionalString (!containerMode) ''
+            packaged_blueprints_dir="$(cat ${packagedBlueprintsDir})"
+            cp -a --no-preserve=ownership "$packaged_blueprints_dir"/. ${lib.escapeShellArg managedBlueprintsDir}/
+          ''}
 
           ${lib.optionalString (cfg.blueprints.files != { }) ''
-            cp -a --no-preserve=ownership ${storedBlueprintsDir}/. ${lib.escapeShellArg managedBlueprintsDir}/
+            # GOTCHA: copy the files, not linkFarm's store symlinks. Authentik
+            # rejects a blueprint whose real path is outside blueprints_dir.
+            cp -RL --no-preserve=ownership,mode ${storedBlueprintsDir}/. ${lib.escapeShellArg managedBlueprintsDir}/
           ''}
 
           ${lib.concatMapStringsSep "\n" (
@@ -758,7 +979,7 @@ in
       };
     };
 
-    systemd.services.authentik-migrate = {
+    systemd.services.authentik-migrate = lib.mkIf (!containerMode) {
       description = "Auth­entik database migrations";
       before = [
         "authentik-server.service"
@@ -796,7 +1017,7 @@ in
       };
     };
 
-    systemd.services.authentik-server = {
+    systemd.services.authentik-server = lib.mkIf (!containerMode) {
       description = "Auth­entik server";
       wantedBy = [ "multi-user.target" ];
       after = [
@@ -833,7 +1054,7 @@ in
       };
     };
 
-    systemd.services.authentik-worker = lib.mkIf cfg.worker.enable {
+    systemd.services.authentik-worker = lib.mkIf (cfg.worker.enable && !containerMode) {
       description = "Auth­entik worker";
       wantedBy = [ "multi-user.target" ];
       after = [
@@ -865,5 +1086,46 @@ in
         ];
       };
     };
+    
+    virtualisation.podman.enable = lib.mkIf containerMode true;
+    virtualisation.oci-containers = lib.mkIf containerMode {
+      backend = "podman";
+      containers = {
+        authentik-server = mkContainer "server";
+      } // lib.optionalAttrs cfg.worker.enable {
+        authentik-worker = mkContainer "worker";
+      };
     };
+
+    systemd.services.authentik-upgrade-steps = lib.mkIf (containerMode && cfg.container.upgradeSteps != [ ]) {
+      description = "Migrate the Authentik database through intermediate releases";
+      after = containerDeps;
+      requires = containerDeps;
+      before = runtimeUnits;
+      path = [ config.virtualisation.podman.package pkgs.curl pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = upgradeStepsScript;
+        # One release's migrations can take a while on a large events table.
+        TimeoutStartSec = "1h";
+      };
+    };
+
+    systemd.services.podman-authentik-server = lib.mkIf containerMode {
+      after =
+        containerDeps
+        ++ [ "network-online.target" ]
+        ++ lib.optional (cfg.container.upgradeSteps != [ ]) "authentik-upgrade-steps.service";
+      requires = containerDeps ++ lib.optional (cfg.container.upgradeSteps != [ ]) "authentik-upgrade-steps.service";
+      wants = [ "network-online.target" ];
+    };
+
+    # The server applies migrations; the worker starts once it is up.
+    systemd.services.podman-authentik-worker = lib.mkIf (containerMode && cfg.worker.enable) {
+      after = containerDeps ++ [ "podman-authentik-server.service" ];
+      requires = containerDeps;
+      wants = [ "podman-authentik-server.service" ];
+    };
+};
 }
