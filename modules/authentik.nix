@@ -393,6 +393,18 @@ in
         description = "Extra `podman run` options for both containers.";
       };
 
+      workerHealthPort = lib.mkOption {
+        type = lib.types.port;
+        default = 9001;
+        description = "Loopback port for the worker's own health endpoint (`/-/health/ready/`).";
+      };
+
+      workerMetricsPort = lib.mkOption {
+        type = lib.types.port;
+        default = 9301;
+        description = "Loopback port for the worker's metrics.";
+      };
+
       upgradeSteps = lib.mkOption {
         type = lib.types.listOf (
           lib.types.submodule {
@@ -633,6 +645,16 @@ in
       containerEnvironment = baseEnvironment // {
         AUTHENTIK_POSTGRESQL__HOST = if cfg.database.createLocally then "/run/postgresql" else cfg.database.host;
         AUTHENTIK_STORAGE__FILE__PATH = "/data";
+      } // lib.optionalAttrs (cfg.domain != null) {
+        # UPSTREAM: 2026.11 will not boot its web workers without a base URL.
+        AUTHENTIK_WEB__BASE_URL = "https://${cfg.domain}";
+      };
+      # GOTCHA: since 2026.5 the worker serves its own health and metrics
+      # endpoints, by default on the server's ports; with host networking the
+      # second one to start fails to bind, so the worker gets loopback ports.
+      workerPorts = {
+        AUTHENTIK_LISTEN__HTTP = "127.0.0.1:${toString cfg.container.workerHealthPort}";
+        AUTHENTIK_LISTEN__METRICS = "127.0.0.1:${toString cfg.container.workerMetricsPort}";
       };
       mkContainer = command: {
         inherit (cfg.container) image imageFile;
@@ -640,6 +662,7 @@ in
         user = "${toString cfg.container.uid}:${toString cfg.container.gid}";
         environment = lib.mapAttrs (_: renderValue) (
           lib.filterAttrs (name: _: !(lib.hasPrefix "AUTHENTIK_REDIS__" name)) containerEnvironment
+          // lib.optionalAttrs (command == "worker") workerPorts
         );
         environmentFiles = [ containerEnvFile ];
         volumes =
